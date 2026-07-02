@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Motion Alarm</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0d1117;
+    color: #e6edf3;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p.sub { color: #8b949e; margin-top: 0; font-size: 14px; text-align: center; }
+  .wrap {
+    position: relative;
+    width: 100%;
+    max-width: 480px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 3px solid #30363d;
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  .wrap.alert {
+    border-color: #ff4d4d;
+    box-shadow: 0 0 25px rgba(255,77,77,0.7);
+  }
+  video, canvas { width: 100%; display: block; }
+  canvas { display: none; }
+  .status {
+    margin-top: 14px;
+    font-size: 16px;
+    font-weight: 600;
+    padding: 8px 16px;
+    border-radius: 20px;
+    background: #21262d;
+  }
+  .status.watching { color: #3fb950; }
+  .status.alert { color: #ff4d4d; background: #2b1114; }
+  .status.off { color: #8b949e; }
+  .controls {
+    margin-top: 18px;
+    width: 100%;
+    max-width: 480px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row label { flex: 0 0 110px; font-size: 13px; color: #8b949e; }
+  input[type=range] { flex: 1; }
+  button {
+    padding: 12px;
+    font-size: 15px;
+    font-weight: 600;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  #toggleBtn { background: #238636; color: white; }
+  #toggleBtn.stop { background: #da3633; }
+  #testBtn { background: #30363d; color: #e6edf3; }
+  .err { color: #ff4d4d; font-size: 13px; margin-top: 10px; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>👁️ Motion Alarm</h1>
+<p class="sub">Watches your camera. Sounds an alarm when it detects change.</p>
+
+<div class="wrap" id="wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div class="status off" id="status">Camera off</div>
+
+<div class="controls">
+  <div class="row">
+    <label>Sensitivity</label>
+    <input type="range" id="sensitivity" min="1" max="50" value="15">
+    <span id="sensVal">15</span>
+  </div>
+  <div class="row">
+    <label>Cooldown (s)</label>
+    <input type="range" id="cooldown" min="1" max="15" value="4">
+    <span id="coolVal">4</span>
+  </div>
+  <button id="toggleBtn">Start Watching</button>
+  <button id="testBtn">🔊 Test Alarm Sound</button>
+  <div class="err" id="err"></div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const statusEl = document.getElementById('status');
+const wrap = document.getElementById('wrap');
+const toggleBtn = document.getElementById('toggleBtn');
+const testBtn = document.getElementById('testBtn');
+const sensSlider = document.getElementById('sensitivity');
+const sensVal = document.getElementById('sensVal');
+const coolSlider = document.getElementById('cooldown');
+const coolVal = document.getElementById('coolVal');
+const errEl = document.getElementById('err');
+
+let stream = null;
+let running = false;
+let prevFrame = null;
+let lastAlarmTime = 0;
+let loopHandle = null;
+let audioCtx = null;
+
+sensSlider.addEventListener('input', () => sensVal.textContent = sensSlider.value);
+coolSlider.addEventListener('input', () => coolVal.textContent = coolSlider.value);
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function playAlarm() {
+  const ac = ensureAudio();
+  const now = ac.currentTime;
+  for (let i = 0; i < 3; i++) {
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(880, now + i * 0.35);
+    osc.frequency.linearRampToValueAtTime(1200, now + i * 0.35 + 0.15);
+    gain.gain.setValueAtTime(0.001, now + i * 0.35);
+    gain.gain.linearRampToValueAtTime(0.25, now + i * 0.35 + 0.02);
+    gain.gain.linearRampToValueAtTime(0.001, now + i * 0.35 + 0.3);
+    osc.connect(gain).connect(ac.destination);
+    osc.start(now + i * 0.35);
+    osc.stop(now + i * 0.35 + 0.32);
+  }
+}
+
+async function startCamera() {
+  errEl.textContent = '';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+  } catch (e) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    } catch (e2) {
+      errEl.textContent = 'Camera access denied or unavailable: ' + e2.message;
+      return false;
+    }
+  }
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = 160;
+  canvas.height = 120;
+  return true;
+}
+
+function stopCamera() {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null;
+  }
+  video.srcObject = null;
+}
+
+function frameDiffScore() {
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  if (!prevFrame) {
+    prevFrame = frame;
+    return 0;
+  }
+  let diffCount = 0;
+  const data1 = frame.data, data2 = prevFrame.data;
+  const pixelThreshold = 30;
+  for (let i = 0; i < data1.length; i += 4) {
+    const b1 = (data1[i] + data1[i+1] + data1[i+2]) / 3;
+    const b2 = (data2[i] + data2[i+1] + data2[i+2]) / 3;
+    if (Math.abs(b1 - b2) > pixelThreshold) diffCount++;
+  }
+  prevFrame = frame;
+  const totalPixels = data1.length / 4;
+  return (diffCount / totalPixels) * 100;
+}
+
+function loop() {
+  if (!running) return;
+  const score = frameDiffScore();
+  const sensitivity = parseFloat(sensSlider.value);
+  const cooldownMs = parseFloat(coolSlider.value) * 1000;
+  const changePercentThreshold = sensitivity * 0.2;
+
+  if (score > changePercentThreshold) {
+    const now = Date.now();
+    if (now - lastAlarmTime > cooldownMs) {
+      lastAlarmTime = now;
+      triggerAlert();
+    }
+  }
+  loopHandle = requestAnimationFrame(() => setTimeout(loop, 150));
+}
+
+let alertTimeout = null;
+function triggerAlert() {
+  statusEl.textContent = '🚨 MOTION DETECTED!';
+  statusEl.className = 'status alert';
+  wrap.classList.add('alert');
+  playAlarm();
+  clearTimeout(alertTimeout);
+  alertTimeout = setTimeout(() => {
+    if (running) {
+      statusEl.textContent = 'Watching...';
+      statusEl.className = 'status watching';
+      wrap.classList.remove('alert');
+    }
+  }, 1200);
+}
+
+toggleBtn.addEventListener('click', async () => {
+  if (!running) {
+    toggleBtn.disabled = true;
+    const ok = await startCamera();
+    toggleBtn.disabled = false;
+    if (!ok) return;
+    ensureAudio();
+    running = true;
+    prevFrame = null;
+    statusEl.textContent = 'Watching...';
+    statusEl.className = 'status watching';
+    toggleBtn.textContent = 'Stop Watching';
+    toggleBtn.classList.add('stop');
+    loop();
+  } else {
+    running = false;
+    stopCamera();
+    statusEl.textContent = 'Camera off';
+    statusEl.className = 'status off';
+    wrap.classList.remove('alert');
+    toggleBtn.textContent = 'Start Watching';
+    toggleBtn.classList.remove('stop');
+  }
+});
+
+testBtn.addEventListener('click', () => {
+  ensureAudio();
+  playAlarm();
+});
+</script>
+
+</body>
+</html>
